@@ -4,6 +4,11 @@ on:
   push:
     branches: [ "main" ]
   workflow_dispatch:
+    inputs:
+      zip_url:
+        description: "Direct URL to ZIP (optional if in repo or Release)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -20,34 +25,49 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Prepare project source
+      - name: Get and unpack project source
         id: project
         run: |
           set -e
           rm -rf _src
           mkdir -p _src
 
-          # Prefer UPDATE_LEVEL zip if present, otherwise first zip in repo
-          ZIP_FILE=$(find . -path "./.git" -prune -o -path "./_src" -prune -o -iname "*UPDATE_LEVEL*.zip" -print | head -n 1 || true)
-          if [ -z "$ZIP_FILE" ]; then
-            ZIP_FILE=$(find . -path "./.git" -prune -o -path "./_src" -prune -o -iname "*.zip" -print | head -n 1 || true)
+          ZIP_INPUT="${{ github.event.inputs.zip_url }}"
+          if [ -z "$ZIP_INPUT" ] && [ -n "${{ secrets.RELEASE_ZIP_URL }}" ]; then
+            ZIP_INPUT="${{ secrets.RELEASE_ZIP_URL }}"
           fi
 
-          if [ -n "$ZIP_FILE" ]; then
-            echo "Extracting ZIP: $ZIP_FILE"
-            unzip -q -o "$ZIP_FILE" -d _src
+          # 1) Try local ZIP in repo first
+          LOCAL_ZIP=$(find . -path "./.git" -prune -o -path "./_src" -prune -iname "*.zip" -print | head -n 1 || true)
+
+          if [ -n "$LOCAL_ZIP" ]; then
+            echo "Using local ZIP: $LOCAL_ZIP"
+            unzip -q -o "$LOCAL_ZIP" -d _src
+          elif [ -n "$ZIP_INPUT" ]; then
+            echo "Downloading ZIP from URL..."
+            curl -fsSL "$ZIP_INPUT" -o _src/project.zip
+            unzip -q -o _src/project.zip -d _src
+          else
+            # 2) Fallback: latest GitHub Release asset ZIP via API
+            echo "Checking latest GitHub Release asset..."
+            ASSET_URL=$(curl -fsSL "https://api.github.com/repos/${{ github.repository }}/releases/latest" \
+              | grep -Eo '"browser_download_url":[[:space:]]*"[^"]+\.zip"' \
+              | head -n 1 | cut -d '"' -f 4 || true)
+            if [ -n "$ASSET_URL" ]; then
+              echo "Downloading release asset: $ASSET_URL"
+              curl -fsSL "$ASSET_URL" -o _src/release.zip
+              unzip -q -o _src/release.zip -d _src
+            fi
           fi
 
-          # Search extracted ZIP first, then repository (excluding .git)
+          # 3) Find settings.gradle in _src or repo
           SETTINGS=$(find _src -name "settings.gradle" -o -name "settings.gradle.kts" | head -n 1 || true)
           if [ -z "$SETTINGS" ]; then
-            SETTINGS=$(find . -path "./.git" -prune -o -path "./_src" -prune -o \( -name "settings.gradle" -o -name "settings.gradle.kts" \) -print | head -n 1 || true)
+            SETTINGS=$(find . -path "./.git" -prune -o -path "./_src" -prune \( -name "settings.gradle" -o -name "settings.gradle.kts" \) -print | head -n 1 || true)
           fi
 
           if [ -z "$SETTINGS" ]; then
-            echo "ERROR: settings.gradle not found. Upload MAFIA_MIM_3X_ANDROID_UPDATE_LEVEL.zip or extracted project files to repo."
-            ls -la
-            ls -la _src || true
+            echo "ERROR: No project found in repo, Release, or zip_url."
             exit 1
           fi
 
@@ -83,9 +103,6 @@ jobs:
             set -o pipefail
           fi
 
-      - name: Setup Gradle cache
-        uses: gradle/actions/setup-gradle@v4
-
       - name: Build Debug APK
         run: |
           set -e
@@ -100,6 +117,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: MAFIA-MIM-UPDATE-LEVEL-debug-apk
+          name: MAFIA-MIM-debug-apk
           path: ${{ steps.project.outputs.root }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
